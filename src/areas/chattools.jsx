@@ -7027,3 +7027,298 @@ export function SavedMessagesPanel({ myId, me, onClose, onChanged, onOpenChat })
     </>
   );
 }
+
+const DEL_TYPES = ['image', 'video'];
+const delHidKey = (uid) => `zchat-hidden-msgs-${uid}`;
+const delChatsKey = (uid) => `zchat-hidden-chats-${uid}`;
+const delAt = (m) => Date.parse(m && m.created_at) || 0;
+function delLocalKeys(uid) {
+  try { const v = JSON.parse(localStorage.getItem(delHidKey(uid)) || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
+}
+async function delServerKeys(uid) {
+  const out = [];
+  for (let from = 0; from < 20000; from += 500) {
+    const { data, error } = await supabase.from('hidden_messages').select('message_id').eq('user_id', uid).order('created_at', { ascending: false }).order('message_id', { ascending: true }).range(from, from + 499);
+    if (error) throw error;
+    (data || []).forEach((r) => { if (r && r.message_id != null) out.push(String(r.message_id)); });
+    if (!data || data.length < 500) break;
+  }
+  return out;
+}
+export async function loadDeletedPhotos(uid) {
+  const server = await delServerKeys(uid);
+  const keys = new Set([...delLocalKeys(uid).map(String), ...server]);
+  const ids = [];
+  const cuts = new Map();
+  const kept = new Set();
+  keys.forEach((k) => {
+    if (/^\d+$/.test(k)) { ids.push(k); return; }
+    const p = k.split(':');
+    if (p[0] === 'clear' && p.length === 4) {
+      const ck = `${p[1]}:${p[2]}`;
+      const ts = Number(p[3]) || 0;
+      if (ts > (cuts.get(ck) || 0)) cuts.set(ck, ts);
+    } else if (p[0] === 'keep' && p[3]) kept.add(p[3]);
+  });
+  const rows = new Map();
+  const put = (m, hid) => {
+    if (!m || m.id == null) return;
+    const k = String(m.id);
+    const cur = rows.get(k);
+    rows.set(k, { m, hid: hid || !!(cur && cur.hid) });
+  };
+  const chunks = [];
+  for (let i = 0; i < ids.length; i += 150) chunks.push(ids.slice(i, i + 150));
+  for (let i = 0; i < chunks.length; i += 4) {
+    const res = await Promise.all(chunks.slice(i, i + 4).map((c) => supabase.from('messages').select('*').in('id', c).in('type', DEL_TYPES).eq('deleted', false)));
+    res.forEach((r) => { if (r.error) throw r.error; (r.data || []).forEach((m) => put(m, true)); });
+  }
+  for (const [ck, ts] of cuts) {
+    const at = ck.indexOf(':');
+    const kind = ck.slice(0, at);
+    const cid = ck.slice(at + 1);
+    if (!cid || (kind !== 'g' && kind !== 'dm')) continue;
+    let q = supabase.from('messages').select('*').in('type', DEL_TYPES).eq('deleted', false).lte('created_at', new Date(ts + 1).toISOString()).order('created_at', { ascending: false }).limit(500);
+    q = kind === 'g' ? q.eq('group_id', cid) : q.is('group_id', null).or(`and(sender_id.eq.${uid},receiver_id.eq.${cid}),and(sender_id.eq.${cid},receiver_id.eq.${uid})`);
+    const { data, error } = await q;
+    if (error) continue;
+    (data || []).forEach((m) => { if (delAt(m) <= ts && !kept.has(String(m.id))) put(m, false); });
+  }
+  const now = Date.now();
+  const items = [];
+  rows.forEach(({ m, hid }) => {
+    if (!m.media_url || m.deleted || !DEL_TYPES.includes(m.type)) return;
+    if (m.expires_at && Date.parse(m.expires_at) <= now) return;
+    if (parseOnce(m)) return;
+    const kind = m.group_id ? 'g' : 'dm';
+    const chatId = m.group_id || (m.sender_id === uid ? m.receiver_id : m.sender_id);
+    if (!chatId) return;
+    const cut = cuts.get(`${kind}:${chatId}`) || 0;
+    const t = delAt(m);
+    const under = !!cut && t <= cut && !kept.has(String(m.id));
+    if (!hid && !under) return;
+    items.push({ key: String(m.id), m, hid, under, kind, chatId, t });
+  });
+  items.sort((a, b) => b.t - a.t || Number(b.key) - Number(a.key));
+  return { items, server };
+}
+async function delChatNames(uid, items) {
+  const names = {};
+  const dms = [...new Set(items.filter((x) => x.kind === 'dm').map((x) => x.chatId))].slice(0, 300);
+  const gs = [...new Set(items.filter((x) => x.kind === 'g').map((x) => x.chatId))].slice(0, 300);
+  const [pr, gr] = await Promise.all([
+    dms.length ? supabase.from('profiles').select('id, name, username, avatar, is_deleted, is_bot, hide_photo').in('id', dms) : Promise.resolve({ data: [] }),
+    gs.length ? supabase.from('groups').select('id, name, avatar').in('id', gs) : Promise.resolve({ data: [] }),
+  ]);
+  sanitizeAvatarList((pr && pr.data) || [], uid).forEach((p) => {
+    names[`dm:${p.id}`] = p.is_deleted ? { name: 'Deleted account', avatar: null } : { name: p.name || (p.username ? `@${p.username}` : 'Someone'), avatar: p.avatar || null };
+  });
+  ((gr && gr.data) || []).forEach((g) => { names[`g:${g.id}`] = { name: g.name || 'Group', avatar: g.avatar || null }; });
+  return names;
+}
+async function delServerDirect(uid, drop, keep) {
+  for (let i = 0; i < drop.length; i += 200) {
+    const d = await supabase.from('hidden_messages').delete().eq('user_id', uid).in('message_id', drop.slice(i, i + 200));
+    if (d.error) throw d.error;
+  }
+  for (let i = 0; i < keep.length; i += 200) {
+    const u = await supabase.from('hidden_messages').upsert(keep.slice(i, i + 200).map((k) => ({ user_id: uid, message_id: k })), { onConflict: 'user_id,message_id', ignoreDuplicates: true });
+    if (u.error) throw u.error;
+  }
+  if (drop.length) {
+    const left = await supabase.from('hidden_messages').select('message_id').eq('user_id', uid).in('message_id', drop.slice(0, 200));
+    if (!left.error && left.data && left.data.length) throw new Error('restore blocked');
+  }
+}
+async function delServerRestore(uid, drop, keep) {
+  for (let i = 0; i < drop.length || i < keep.length; i += 500) {
+    const a = drop.slice(i, i + 500);
+    const b = keep.slice(i, i + 500);
+    let r;
+    try { r = await supabase.rpc('zchat_restore_hidden', { p_remove: a, p_keep: b }); } catch (e) { r = { error: e }; }
+    if (r && r.error && rpcMissing(r.error)) { await delServerDirect(uid, drop.slice(i), keep.slice(i)); return; }
+    if (r && r.error) throw r.error;
+    if (r && r.data && r.data.ok === false) throw new Error(r.data.reason || 'restore failed');
+  }
+}
+export async function restoreDeletedPhotos(uid, list, serverKeys) {
+  const remove = [...new Set(list.filter((x) => x.hid).map((x) => x.key))];
+  const keep = [...new Set(list.filter((x) => x.under).map((x) => `keep:${x.kind}:${x.chatId}:${x.key}:${x.t}`))];
+  const dmIds = new Set(list.filter((x) => x.kind === 'dm').map((x) => x.chatId));
+  const chatKeys = (serverKeys || []).filter((k) => k.indexOf('chat:') === 0 && dmIds.has(k.split(':')[1]));
+  const drop = [...remove, ...chatKeys];
+  await delServerRestore(uid, drop, keep);
+  const gone = new Set(remove);
+  const next = delLocalKeys(uid).filter((k) => !gone.has(String(k)));
+  const have = new Set(next.map(String));
+  keep.forEach((k) => { if (!have.has(k)) next.push(k); });
+  try { localStorage.setItem(delHidKey(uid), JSON.stringify(next)); } catch {}
+  if (dmIds.size) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(delChatsKey(uid)) || '{}');
+      if (Array.isArray(raw)) localStorage.setItem(delChatsKey(uid), JSON.stringify(raw.filter((id) => !dmIds.has(id))));
+      else if (raw && typeof raw === 'object' && [...dmIds].some((id) => id in raw)) {
+        dmIds.forEach((id) => { delete raw[id]; });
+        localStorage.setItem(delChatsKey(uid), JSON.stringify(raw));
+      }
+    } catch {}
+  }
+  try { window.dispatchEvent(new Event('zchat-hidden-changed')); } catch {}
+  return { drop, keep };
+}
+function delRestoredLabel(list) {
+  const n = list.length;
+  const vids = list.filter((x) => x.m.type === 'video').length;
+  if (n === 1) return vids ? 'Video restored' : 'Photo restored';
+  if (!vids) return `${n} photos restored`;
+  if (vids === n) return `${n} videos restored`;
+  return `${n} photos and videos restored`;
+}
+function DelPhotoView({ item, title, busy, onClose, onRestore }) {
+  useBackClose(true, onClose);
+  const m = item.m;
+  const video = m.type === 'video';
+  const when = fmtDate(new Date(m.created_at), { day: 'numeric', month: 'short', year: 'numeric' });
+  return (
+    <Portal>
+      <div role="dialog" aria-label={video ? 'Deleted video' : 'Deleted photo'} style={{ position: 'fixed', inset: 0, zIndex: 80, background: '#000', color: '#fff', display: 'flex', flexDirection: 'column' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, padding: '0 8px', paddingTop: 'env(safe-area-inset-top)', height: 52, boxSizing: 'content-box', flexShrink: 0 }}>
+          <div role="button" aria-label="Back" onClick={onClose} className="zchat-press" style={{ width: 44, height: 44, display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer' }}><ArrowLeft size={24} /></div>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontSize: 15.5, fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{title}</div>
+            <div style={{ fontSize: 12, opacity: 0.7 }}>{when}</div>
+          </div>
+        </div>
+        <div style={{ flex: 1, minHeight: 0, position: 'relative', overflow: 'hidden' }}>
+          {video
+            ? <MediaVideo src={m.media_url} controls playsInline style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain', display: 'block', background: '#000' }} />
+            : <MediaImg src={m.media_url} draggable={false} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain', display: 'block' }} />}
+          <SensTileVeil m={m} />
+        </div>
+        <div style={{ padding: '12px 16px', paddingBottom: 'calc(14px + env(safe-area-inset-bottom))', flexShrink: 0 }}>
+          <button type="button" disabled={busy} onClick={onRestore} className="zchat-press" style={{ width: '100%', height: 48, borderRadius: 14, border: 'none', background: '#fff', color: '#111', fontFamily: FONT, fontSize: 15, fontWeight: 800, cursor: busy ? 'default' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+            {busy ? <Spinner size={17} color="#111" /> : 'Restore'}
+          </button>
+        </div>
+      </div>
+    </Portal>
+  );
+}
+export function DeletedPhotosPage({ myId, onClose }) {
+  useBackClose(true, onClose);
+  const { theme } = useTheme();
+  const [items, setItems] = useState(null);
+  const [names, setNames] = useState({});
+  const [fail, setFail] = useState(null);
+  const [picking, setPicking] = useState(false);
+  const [picked, setPicked] = useState(() => new Set());
+  const [busy, setBusy] = useState(false);
+  const [view, setView] = useState(null);
+  const serverRef = useRef([]);
+  const aliveRef = useRef(true);
+  useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; }; }, []);
+  const load = async () => {
+    setFail(null);
+    setItems(null);
+    try {
+      const res = await loadDeletedPhotos(myId);
+      if (!aliveRef.current) return;
+      serverRef.current = res.server;
+      setItems(res.items);
+      if (res.items.length) delChatNames(myId, res.items).then((n) => { if (aliveRef.current) setNames(n); }, () => {});
+    } catch (e) {
+      if (aliveRef.current) setFail({ code: e && e.code ? String(e.code) : '' });
+    }
+  };
+  useEffect(() => { load(); }, [myId]);
+  const restore = async (list) => {
+    if (busy || !list.length) return;
+    setBusy(true);
+    try {
+      const done = await restoreDeletedPhotos(myId, list, serverRef.current);
+      if (!aliveRef.current) return;
+      const gone = new Set(list.map((x) => x.key));
+      const dropped = new Set(done.drop);
+      serverRef.current = [...serverRef.current.filter((k) => !dropped.has(k)), ...done.keep];
+      setItems((prev) => (prev || []).filter((x) => !gone.has(x.key)));
+      setPicked(new Set());
+      setPicking(false);
+      setView(null);
+      hapticTap();
+      appSnack(delRestoredLabel(list));
+    } catch (e) {
+      appSnack(friendlyError(e, "Couldn't restore. Try again."));
+    }
+    if (aliveRef.current) setBusy(false);
+  };
+  const sections = useMemo(() => {
+    const map = new Map();
+    (items || []).forEach((x) => {
+      const ck = `${x.kind}:${x.chatId}`;
+      if (!map.has(ck)) map.set(ck, { ck, kind: x.kind, list: [] });
+      map.get(ck).list.push(x);
+    });
+    return [...map.values()];
+  }, [items]);
+  const infoOf = (ck) => names[ck] || null;
+  const togglePick = (k) => setPicked((prev) => { const n = new Set(prev); if (n.has(k)) n.delete(k); else n.add(k); return n; });
+  const count = items ? items.length : 0;
+  const pickedList = (items || []).filter((x) => picked.has(x.key));
+  const right = count && !busy ? (
+    <div role="button" aria-label={picking ? 'Stop selecting' : 'Select photos'} onClick={() => { if (picking) setPicked(new Set()); setPicking((v) => !v); }} style={{ padding: '0 12px', height: 44, display: 'flex', alignItems: 'center', cursor: 'pointer', color: theme.coral, fontSize: 15, fontWeight: 700 }}>{picking ? 'Cancel' : 'Select'}</div>
+  ) : null;
+  const canGo = picking ? pickedList.length > 0 : count > 0;
+  const footer = count ? (
+    <button type="button" disabled={busy || !canGo} onClick={() => restore(picking ? pickedList : items)} className="zchat-press" style={{ width: '100%', height: 48, borderRadius: 14, border: 'none', background: canGo ? theme.coral : theme.rowBg, color: canGo ? '#fff' : theme.muted, fontFamily: FONT, fontSize: 15, fontWeight: 800, cursor: busy || !canGo ? 'default' : 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+      {busy && !view ? <Spinner size={17} color="#fff" /> : picking ? (pickedList.length ? `Restore ${pickedList.length}` : 'Restore') : 'Restore all'}
+    </button>
+  ) : null;
+  return (
+    <>
+      <FullPage title="Deleted photos" subtitle={count ? `${count} ${count === 1 ? 'item' : 'items'}` : undefined} onBack={onClose} zIndex={74} pad={false} right={right} footer={footer}>
+        <div style={{ fontSize: 13.5, color: theme.muted, lineHeight: 1.5, padding: '8px 20px 6px', textWrap: 'pretty' }}>Photos and videos you deleted just for you. Restore puts them back in the chat.</div>
+        {fail ? <LoadFail code={fail.code} onRetry={load} where="Deleted photos" />
+          : items === null ? <div style={{ display: 'flex', justifyContent: 'center', padding: 44 }}><Spinner size={22} color={theme.ink} /></div>
+          : !items.length ? <EmptyState icon={<ImageIcon size={34} />} title="No deleted photos" text="When you delete a photo or video just for you, you can bring it back from here." />
+          : sections.map((s) => {
+            const info = infoOf(s.ck);
+            return (
+              <div key={s.ck} style={{ paddingBottom: 6 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '14px 16px 8px', minHeight: 28 }}>
+                  {info ? <Avatar emoji={info.avatar} name={info.name} size={28} /> : <div style={{ width: 28, height: 28, borderRadius: 14, background: theme.rowBg, flexShrink: 0 }} />}
+                  <div style={{ flex: 1, minWidth: 0, fontSize: 15, fontWeight: 700, color: theme.ink, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{info ? info.name : ' '}</div>
+                  <div style={{ fontSize: 13, color: theme.muted, flexShrink: 0 }}>{s.list.length}</div>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 2 }}>
+                  {s.list.map((x) => {
+                    const on = picked.has(x.key);
+                    const dim = picking && !on ? 0.5 : 1;
+                    return (
+                      <div key={x.key} role="button" aria-label={x.m.type === 'video' ? 'Deleted video' : 'Deleted photo'} aria-pressed={picking ? on : undefined} onClick={() => (picking ? togglePick(x.key) : setView(x))}
+                        style={{ position: 'relative', aspectRatio: '1 / 1', background: '#000', cursor: 'pointer', overflow: 'hidden' }}>
+                        {x.m.type === 'image'
+                          ? <MediaImg src={x.m.media_url} loading="lazy" draggable={false} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block', opacity: dim }} />
+                          : <VideoThumb src={x.m.media_url} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block', pointerEvents: 'none', opacity: dim }} />}
+                        {!picking && <SensTileVeil m={x.m} />}
+                        {x.m.type === 'video' && !picking && (
+                          <div style={{ position: 'absolute', left: 6, bottom: 6, width: 22, height: 22, borderRadius: '50%', background: 'rgba(0,0,0,0.55)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                            <Play size={11} color="white" style={{ marginLeft: 1 }} />
+                          </div>
+                        )}
+                        {picking && (
+                          <div style={{ position: 'absolute', top: 6, right: 6, width: 20, height: 20, borderRadius: '50%', border: '2px solid white', background: on ? '#2563eb' : 'rgba(0,0,0,0.35)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                            {on && <Check size={12} color="white" strokeWidth={4} />}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+      </FullPage>
+      {view && <DelPhotoView item={view} title={(infoOf(`${view.kind}:${view.chatId}`) || {}).name || ''} busy={busy} onClose={() => setView(null)} onRestore={() => restore([view])} />}
+    </>
+  );
+}

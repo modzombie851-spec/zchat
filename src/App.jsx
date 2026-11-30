@@ -148,6 +148,7 @@ export const DraftsPage = zLazy(() => import('./areas/chattools.jsx'), 'DraftsPa
 export const BubbleShopPage = zLazy(() => import('./areas/shop.jsx'), 'BubbleShopPage', 'shop');
 export const TextStylePanel = zLazy(() => import('./areas/chattools.jsx'), 'TextStylePanel', 'chattools');
 export const FoldersManagerPage = zLazy(() => import('./areas/chattools.jsx'), 'FoldersManagerPage', 'chattools');
+export const DeletedPhotosPage = zLazy(() => import('./areas/chattools.jsx'), 'DeletedPhotosPage', 'chattools');
 export const ReplyIdeasPanel = zLazy(() => import('./areas/chattools.jsx'), 'ReplyIdeasPanel', 'chattools');
 export const WaImportPage = zLazy(() => import('./areas/chattools.jsx'), 'WaImportPage', 'chattools');
 export const WaImportViewer = zLazy(() => import('./areas/chattools.jsx'), 'WaImportViewer', 'chattools');
@@ -18762,7 +18763,7 @@ function useBotFollowerCount(botId) {
   return BOT_FOLLOWER_BASE + real;
 }
 
-export const APP_VERSION = '58.6V';
+export const APP_VERSION = '58.7V';
 const WN_REV = 55;
 const STORY_SHARE_TEXT = 'Shared a story';
 const accountsThatBlockedMe = new Set();
@@ -28489,15 +28490,41 @@ async function histFetch(chat, myId, cur, dir, limit, incl) {
     return asc ? data : data.slice().reverse();
   } catch { return null; }
 }
+async function histKeptFetch(chat, myId, ids) {
+  const out = [];
+  for (let i = 0; i < ids.length && i < 900; i += 150) {
+    try {
+      const r = await histChatQuery(chat, myId, null).in('id', ids.slice(i, i + 150));
+      if (r.error) return null;
+      (r.data || []).forEach((m) => out.push(m));
+    } catch { return null; }
+  }
+  return out;
+}
+function histAsc(a, b) {
+  return (Date.parse(a.created_at) || 0) - (Date.parse(b.created_at) || 0) || Number(a.id) - Number(b.id);
+}
 export function chatClearedAt(hidden, kind, id) {
   const pre = `clear:${kind}:${id}:`;
   let at = 0;
   hidden.forEach((k) => { if (typeof k === 'string' && k.indexOf(pre) === 0) { const v = Number(k.slice(pre.length)) || 0; if (v > at) at = v; } });
   return at;
 }
+function keptAllIds(hidden) {
+  const out = new Set();
+  hidden.forEach((k) => { if (typeof k === 'string' && k.indexOf('keep:') === 0) { const v = k.split(':')[3]; if (v) out.add(v); } });
+  return out;
+}
+export function keptRowIds(hidden, kind, id) {
+  const pre = `keep:${kind}:${id}:`;
+  const out = [];
+  hidden.forEach((k) => { if (typeof k === 'string' && k.indexOf(pre) === 0) { const v = k.slice(pre.length).split(':')[0]; if (/^\d+$/.test(v)) out.push(v); } });
+  return out;
+}
 export function histKeepRows(rows, hidden, cut) {
   const now = Date.now();
-  return (rows || []).filter((m) => m && !hidden.has(m.id) && !hidden.has(String(m.id)) && !(m.expires_at && new Date(m.expires_at).getTime() <= now) && !(cut && (Date.parse(m.created_at) || 0) <= cut));
+  const kept = cut ? keptAllIds(hidden) : null;
+  return (rows || []).filter((m) => m && !hidden.has(m.id) && !hidden.has(String(m.id)) && !(m.expires_at && new Date(m.expires_at).getTime() <= now) && !(cut && (Date.parse(m.created_at) || 0) <= cut && !kept.has(String(m.id))));
 }
 function dropChatLocal(uid) {
   if (!uid) return Promise.resolve();
@@ -35968,6 +35995,15 @@ function ChatApp({ session, onLogout, onNeedsProfile, savedAccounts, onSwitchAcc
   const [folders, setFoldersRaw] = useState(() => readFolders(session.user.id));
   const [folderEdit, setFolderEdit] = useState(null);
   const [foldersOpen, setFoldersOpen] = useState(false);
+  const [delPhotosOpen, setDelPhotosOpen] = useState(false);
+  const loadConvLatestRef = useRef(null);
+  useEffect(() => {
+    const open = () => setDelPhotosOpen(true);
+    const changed = () => { const f = loadConvLatestRef.current; if (f) f(); };
+    window.addEventListener('zchat-open-deleted-photos', open);
+    window.addEventListener('zchat-hidden-changed', changed);
+    return () => { window.removeEventListener('zchat-open-deleted-photos', open); window.removeEventListener('zchat-hidden-changed', changed); };
+  }, []);
   const [walletOpen, setWalletOpen] = useState(false);
   const [nearbyHit, setNearbyHit] = useState(null);
   useEffect(() => { loadCustomTones(); }, []);
@@ -37998,6 +38034,7 @@ function ChatApp({ session, onLogout, onNeedsProfile, savedAccounts, onSwitchAcc
     return () => { alive = false; };
   }, [me && me.id]);
 
+  loadConvLatestRef.current = loadConversations;
   const openDeepLink = (params) => {
     const acc = params.get('acc');
     if (acc && acc !== session.user.id) {
@@ -39427,6 +39464,7 @@ function ChatApp({ session, onLogout, onNeedsProfile, savedAccounts, onSwitchAcc
     setMessages([...visible, ...queuedMessagesFor('group', group.id)]);
     setLoadingConvo(false);
     loadGroupMembers(group.id);
+    keptFill('g', group.id, data, hidden, seq);
     const ids = visible.map((m) => m.id).slice(-400);
     if (ids.length) {
       const { data: likes, error: likesErr } = await supabase.from('message_likes').select('*').in('message_id', ids);
@@ -40355,6 +40393,7 @@ function ChatApp({ session, onLogout, onNeedsProfile, savedAccounts, onSwitchAcc
     msgOwnerRef.current = dKey;
     setMessages([...visible, ...queuedMessagesFor('dm', profile.id)]);
     setLoadingConvo(false);
+    keptFill('dm', profile.id, data, hidden, seq);
     const unreadIds = requestIdsRef.current.has(profile.id) ? [] : visible.filter((m) => m.sender_id === profile.id && !m.read).map((m) => m.id);
     if (unreadIds.length) markLocalRead(profile.id, unreadIds);
     const [, likesRes] = await Promise.all([
@@ -43804,6 +43843,28 @@ function ChatApp({ session, onLogout, onNeedsProfile, savedAccounts, onSwitchAcc
     const hidden = getHiddenMsgIds();
     return histKeepRows(rows, hidden, chatClearedAt(hidden, chat.kind, chat.id));
   };
+  const keptFill = (kind, id, data, hidden, seq) => {
+    const want = keptRowIds(hidden, kind, id);
+    if (!want.length) return;
+    const win = (data || []).filter(histServerRow);
+    const oldest = win[0];
+    const cut = chatClearedAt(hidden, kind, id);
+    if (oldest && win.length >= CHAT_HISTORY_LIMIT && !(cut && (Date.parse(oldest.created_at) || 0) <= cut)) return;
+    const inWin = new Set(win.map((m) => String(m.id)));
+    const need = want.filter((x) => !inWin.has(x));
+    if (!need.length) return;
+    histKeptFetch({ g: kind === 'g', id }, session.user.id, need).then((rows) => {
+      if (!rows || !rows.length || openSeqRef.current !== seq) return;
+      const floor = oldest ? histCur(oldest) : null;
+      const keep = histKeepRows(rows, getHiddenMsgIds(), 0).filter((m) => histServerRow(m) && (!floor || !histNewer(m, floor))).sort(histAsc);
+      if (!keep.length) return;
+      setMessages((prev) => {
+        const have = new Set(prev.map((m) => String(m.id)));
+        const add = keep.filter((m) => !have.has(String(m.id)));
+        return add.length ? [...add, ...prev] : prev;
+      });
+    }, () => {});
+  };
   const histNote = (rows) => {
     const mp = histAtRef.current;
     (rows || []).forEach((m) => { if (m && m.id != null && m.created_at) mp.set(String(m.id), m.created_at); });
@@ -43901,6 +43962,16 @@ function ChatApp({ session, onLogout, onNeedsProfile, savedAccounts, onSwitchAcc
       if (page.length) cur = histCur(page[0]);
       if (cutAt && page.length && (Date.parse(page[page.length - 1].created_at) || 0) <= cutAt) done = true;
       got = histKeepRows(page, hidden, cutAt);
+    }
+    if (ok && done && cutAt && !stale()) {
+      const want = keptRowIds(hidden, chat.kind, chat.id).filter((x) => !got.some((m) => String(m.id) === x));
+      const extra = want.length ? await histKeptFetch(chat, session.user.id, want) : null;
+      if (extra && extra.length && !stale()) {
+        const base0 = histCur(first);
+        const seen = new Set(got.map((m) => String(m.id)));
+        const more = histKeepRows(extra, hidden, 0).filter((m) => histServerRow(m) && !seen.has(String(m.id)) && !histNewer(m, base0));
+        if (more.length) got = [...more, ...got].sort(histAsc);
+      }
     }
     clearTimeout(show);
     h.busy = false;
@@ -48132,6 +48203,9 @@ function ChatApp({ session, onLogout, onNeedsProfile, savedAccounts, onSwitchAcc
           <Volume2 size={15} />Reading aloud
           <button type="button" onClick={() => { try { window.speechSynthesis.cancel(); } catch {} setSpeaking(false); }} style={{ height: 26, padding: '0 10px', borderRadius: 13, border: 'none', background: 'rgba(127,127,127,0.25)', color: 'inherit', fontWeight: 800, fontSize: 12, cursor: 'pointer', fontFamily: FONT }}>Stop</button>
         </div>
+      )}
+      {delPhotosOpen && (
+        <DeletedPhotosPage myId={session.user.id} onClose={() => setDelPhotosOpen(false)} />
       )}
       {foldersOpen && (
         <FoldersManagerPage uid={session.user.id} onClose={() => setFoldersOpen(false)} onEdit={(f) => setFolderEdit(f)} onNew={() => setFolderEdit({ __new: true })} />

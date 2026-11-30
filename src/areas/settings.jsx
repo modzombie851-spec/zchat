@@ -3794,6 +3794,7 @@ function ChatsPrefsSection() {
       {row(<WriteHelpIcon size={16} />, 'Writing help', 'A pen button helps fix spelling or change the tone before you send', wHelp, setWHelp)}
       {row(<TextBombIcon size={16} />, 'Quick actions in chats', 'A small tab on the right edge for bomb, style, buzz and coin flip. Tuck it away with Hide', railOn, setRailOn)}
       <IgRow inset={false} icon={<FolderIcon size={16} />} label="Chat folders" sub="Make tabs like Family or Work and pick the order" onClick={() => { try { window.dispatchEvent(new Event('zchat-open-folders')); } catch {} }} />
+      <IgRow inset={false} icon={<ImageIcon size={16} />} label="Deleted photos" sub="Bring back photos and videos you deleted just for you" onClick={() => { try { window.dispatchEvent(new Event('zchat-open-deleted-photos')); } catch {} }} />
       {row(<Mic size={16} />, 'Play voice messages in a row', 'The next voice message starts when one ends', vauto, setVauto)}
       <IgHeading>Privacy on this device</IgHeading>
       {row(<EyeOff size={16} />, 'Hide message previews', 'Your chat list shows New message instead of the text', hidePrev, setHidePrev)}
